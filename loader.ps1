@@ -53,6 +53,13 @@ function Unprotect-Payload([string]$Base64, [string]$Password) {
     $aes.Key = $encKey; $aes.IV = $iv
     $aes.Mode = 'CBC'; $aes.Padding = 'PKCS7'
     $plain = $aes.CreateDecryptor().TransformFinalBlock($ct, 0, $ct.Length)
+    if ($plain.Length -gt 2 -and $plain[0] -eq 0x1f -and $plain[1] -eq 0x8b) {   # gzip-compressed menu
+        $in  = New-Object IO.MemoryStream(,$plain)
+        $gz  = New-Object IO.Compression.GZipStream($in, [IO.Compression.CompressionMode]::Decompress)
+        $out = New-Object IO.MemoryStream
+        $gz.CopyTo($out); $gz.Dispose()
+        $plain = $out.ToArray()
+    }
     return [Text.Encoding]::UTF8.GetString($plain)
 }
 
