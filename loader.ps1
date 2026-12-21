@@ -1,6 +1,6 @@
 # ===========================================================================
 #  loader.ps1  -  public entry point
-#  Run with:  irm https://raw.githubusercontent.com/Jayminai/tools/main/loader.ps1 | iex
+#  Run with:  irm jayminai.github.io/tools | iex
 #
 #  This file is public and contains NO secrets. The real menu lives in
 #  payload.txt, AES-256 encrypted. Without the password it cannot be read.
@@ -9,7 +9,7 @@
 $ErrorActionPreference = 'Stop'
 
 # ---- EDIT THESE TWO LINES -------------------------------------------------
-$LoaderUrl  = 'https://raw.githubusercontent.com/Jayminai/tools/main/loader.ps1'
+$LoaderUrl  = 'https://jayminai.github.io/tools/'
 $PayloadUrl = 'https://raw.githubusercontent.com/Jayminai/tools/main/payload.txt'
 # ---------------------------------------------------------------------------
 
