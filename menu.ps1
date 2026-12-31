@@ -11,6 +11,24 @@
 
 function Wait-Menu { Write-Host; Read-Host 'Press Enter to return to the menu' | Out-Null }
 function Invoke-Tool([string]$Code) { & ([scriptblock]::Create($Code)) }
+function Confirm-Action([string]$Prompt) {
+    $a = ([string](Read-Host "$Prompt (Y/N)")).Trim().ToUpper()
+    return ($a -eq 'Y')
+}
+function Get-ReportDir {
+    $d = 'C:\ITSupport'
+    if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+    return $d
+}
+function Get-InstalledApps {
+    $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    Get-ItemProperty $keys -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -and -not $_.SystemComponent } |
+        Select-Object @{n='Name';e={$_.DisplayName}}, @{n='Version';e={$_.DisplayVersion}}, Publisher, @{n='Installed';e={$_.InstallDate}} |
+        Sort-Object Name -Unique
+}
 
 # ----------------------------- Windows 11 Quick Check ----------------------
 $Code_Win11Check = @'
@@ -1425,6 +1443,326 @@ $Tools = [ordered]@{
             Write-Host 'Done. A restart is recommended.' -ForegroundColor Green
         }
     }
+
+    # ======================== EVERYDAY IT SUPPORT ========================
+
+    '7' = @{
+        Name = 'Network diagnostics (IP, gateway, DNS, internet, domain)'
+        Run  = {
+            function Test-One([string]$Label, [string]$Target) {
+                Write-Host ('  {0,-28}' -f $Label) -NoNewline
+                if (-not $Target) { Write-Host 'skipped (none)' -ForegroundColor DarkGray; return }
+                if (Test-Connection -ComputerName $Target -Count 2 -Quiet -ErrorAction SilentlyContinue) { Write-Host "OK ($Target)" -ForegroundColor Green }
+                else { Write-Host "FAILED ($Target)" -ForegroundColor Red }
+            }
+            Write-Host "`n  NETWORK ADAPTERS (connected)" -ForegroundColor Cyan
+            $cfg = @(Get-NetIPConfiguration | Where-Object { $_.NetAdapter.Status -eq 'Up' })
+            $cfg | ForEach-Object {
+                [pscustomobject]@{
+                    Adapter = $_.InterfaceAlias
+                    IPv4    = ($_.IPv4Address.IPAddress -join ', ')
+                    Gateway = ($_.IPv4DefaultGateway.NextHop -join ', ')
+                    DNS     = (($_.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | ForEach-Object { $_.ServerAddresses }) -join ', ')
+                    MAC     = $_.NetAdapter.MacAddress
+                    Speed   = $_.NetAdapter.LinkSpeed
+                }
+            } | Format-List | Out-Host
+
+            $gw = ($cfg | Where-Object { $_.IPv4DefaultGateway } | Select-Object -First 1).IPv4DefaultGateway.NextHop
+            Write-Host '  CONNECTIVITY TESTS' -ForegroundColor Cyan
+            Test-One 'Default gateway' $gw
+            Test-One 'Internet (8.8.8.8)' '8.8.8.8'
+            Write-Host ('  {0,-28}' -f 'DNS lookup (microsoft.com)') -NoNewline
+            try {
+                $r = Resolve-DnsName microsoft.com -Type A -ErrorAction Stop | Where-Object { $_.IPAddress } | Select-Object -First 1
+                Write-Host "OK ($($r.IPAddress))" -ForegroundColor Green
+            } catch { Write-Host 'FAILED' -ForegroundColor Red }
+            Write-Host ('  {0,-28}' -f 'Public IP') -NoNewline
+            try { Write-Host (Invoke-RestMethod 'https://api.ipify.org' -TimeoutSec 6 -UseBasicParsing) -ForegroundColor Green }
+            catch { Write-Host 'could not get' -ForegroundColor Yellow }
+
+            $cs = Get-CimInstance Win32_ComputerSystem
+            if ($cs.PartOfDomain) {
+                Write-Host ('  {0,-28}' -f 'Domain controller') -NoNewline
+                $dc = Resolve-DnsName "_ldap._tcp.dc._msdcs.$($cs.Domain)" -Type SRV -DnsOnly -ErrorAction SilentlyContinue | Where-Object { $_.NameTarget } | Select-Object -First 1
+                if ($dc) { Write-Host "found ($($dc.NameTarget))" -ForegroundColor Green } else { Write-Host 'NOT found - check DNS settings' -ForegroundColor Red }
+                Write-Host ('  {0,-28}' -f 'Trust with domain') -NoNewline
+                if (Test-ComputerSecureChannel -ErrorAction SilentlyContinue) { Write-Host 'OK' -ForegroundColor Green }
+                else { Write-Host 'BROKEN - repair or rejoin the domain' -ForegroundColor Red }
+            }
+            $wifi = @(netsh wlan show interfaces 2>$null | Select-String '^\s+(SSID|Signal|Radio type|Receive rate \(Mbps\))\s*:')
+            if ($wifi.Count) {
+                Write-Host "`n  WI-FI" -ForegroundColor Cyan
+                $wifi | ForEach-Object { Write-Host ('  ' + $_.Line.Trim()) }
+            }
+        }
+    }
+
+    '8' = @{
+        Name = 'Renew IP address (release / renew / flush DNS)'
+        Run  = {
+            Write-Host '  Releasing IP...' -ForegroundColor Yellow
+            ipconfig /release | Out-Null
+            Write-Host '  Renewing IP (can take up to a minute)...' -ForegroundColor Yellow
+            ipconfig /renew | Out-Null
+            ipconfig /flushdns | Out-Null
+            ipconfig /registerdns | Out-Null
+            Get-NetIPConfiguration | Where-Object { $_.NetAdapter.Status -eq 'Up' } | ForEach-Object {
+                Write-Host ('  {0,-24} {1}' -f $_.InterfaceAlias, ($_.IPv4Address.IPAddress -join ', ')) -ForegroundColor Green
+            }
+        }
+    }
+
+    '9' = @{
+        Name = 'Show saved Wi-Fi passwords'
+        Run  = {
+            $profiles = @(netsh wlan show profiles 2>$null | Select-String 'All User Profile\s*:\s*(.+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() })
+            if (-not $profiles.Count) { Write-Host '  No saved Wi-Fi networks on this PC.' -ForegroundColor Yellow; return }
+            for ($i = 0; $i -lt $profiles.Count; $i++) { Write-Host ('   {0,2}. {1}' -f ($i + 1), $profiles[$i]) }
+            $n = 0
+            $a = Read-Host '  Number of the network (Enter = all)'
+            $pick = if ([int]::TryParse($a, [ref]$n) -and $n -ge 1 -and $n -le $profiles.Count) { @($profiles[$n - 1]) } else { $profiles }
+            Write-Host ''
+            foreach ($p in $pick) {
+                $key = cmd /c "netsh wlan show profile name=`"$p`" key=clear" | Select-String 'Key Content\s*:\s*(.+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() }
+                if (-not $key) { $key = '(open network or not stored)' }
+                Write-Host ('  {0,-32} ' -f $p) -NoNewline
+                Write-Host $key -ForegroundColor Green
+            }
+        }
+    }
+
+    '10' = @{
+        Name = 'Printers: show queue / clear stuck jobs'
+        Run  = {
+            Write-Host "`n  PRINTERS" -ForegroundColor Cyan
+            Get-Printer -ErrorAction SilentlyContinue |
+                Select-Object Name, PrinterStatus, @{n='Jobs';e={ @(Get-PrintJob -PrinterName $_.Name -ErrorAction SilentlyContinue).Count }}, PortName |
+                Format-Table -AutoSize | Out-Host
+            if (Confirm-Action '  Clear ALL print jobs and restart the Print Spooler?') {
+                Stop-Service Spooler -Force -ErrorAction SilentlyContinue
+                Remove-Item "$env:SystemRoot\System32\spool\PRINTERS\*" -Force -Recurse -ErrorAction SilentlyContinue
+                Start-Service Spooler
+                Write-Host '  Print queue cleared and spooler restarted.' -ForegroundColor Green
+            }
+        }
+    }
+
+    '11' = @{
+        Name = 'Reset Windows Update (when updates are stuck/failing)'
+        Run  = {
+            Write-Host '  Stops the update services, renames the update cache folders, then starts them again.' -ForegroundColor DarkGray
+            if (-not (Confirm-Action '  Reset Windows Update components now?')) { return }
+            $svcs = 'wuauserv', 'bits', 'cryptsvc', 'msiserver'
+            foreach ($s in $svcs) { Write-Host "  Stopping $s..."; & sc.exe stop $s 2>&1 | Out-Null }
+            Start-Sleep -Seconds 5
+            $stamp = Get-Date -Format 'yyyyMMddHHmmss'
+            foreach ($p in "$env:SystemRoot\SoftwareDistribution", "$env:SystemRoot\System32\catroot2") {
+                if (Test-Path $p) {
+                    try { Rename-Item $p ("{0}.old.{1}" -f (Split-Path $p -Leaf), $stamp) -ErrorAction Stop; Write-Host "  Renamed $p" -ForegroundColor Green }
+                    catch { Write-Host "  Could not rename $p (in use) - restart the PC and try again." -ForegroundColor Yellow }
+                }
+            }
+            foreach ($s in $svcs) { Start-Service $s -ErrorAction SilentlyContinue }
+            Write-Host '  Done. Open Settings > Windows Update and check for updates.' -ForegroundColor Green
+        }
+    }
+
+    '12' = @{
+        Name = 'Installed software (search / export to CSV)'
+        Run  = {
+            $apps = @(Get-InstalledApps)
+            $f = Read-Host '  Filter by name (Enter = show all)'
+            if ($f) { $apps = @($apps | Where-Object { $_.Name -like "*$f*" }) }
+            $apps | Format-Table -AutoSize | Out-Host
+            Write-Host ('  {0} program(s).' -f $apps.Count)
+            if ($apps.Count -and (Confirm-Action '  Save this list to C:\ITSupport?')) {
+                $file = Join-Path (Get-ReportDir) ('Software_{0}_{1:yyyyMMdd_HHmm}.csv' -f $env:COMPUTERNAME, (Get-Date))
+                $apps | Export-Csv $file -NoTypeInformation
+                Write-Host "  Saved: $file" -ForegroundColor Green
+            }
+        }
+    }
+
+    '13' = @{
+        Name = 'Disk & battery health'
+        Run  = {
+            Write-Host "`n  PHYSICAL DISKS" -ForegroundColor Cyan
+            $pds = @(Get-PhysicalDisk -ErrorAction SilentlyContinue)
+            $pds | Select-Object FriendlyName, MediaType, @{n='Size GB';e={[math]::Round($_.Size / 1GB)}}, HealthStatus, OperationalStatus |
+                Format-Table -AutoSize | Out-Host
+            $rel = foreach ($d in $pds) {
+                $r = $d | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+                if ($r) { [pscustomobject]@{ Disk = $d.FriendlyName; 'Temp C' = $r.Temperature; 'Wear %' = $r.Wear; 'Read errors' = $r.ReadErrorsTotal; 'Power-on hours' = $r.PowerOnHours } }
+            }
+            if ($rel) { $rel | Format-Table -AutoSize | Out-Host }
+
+            Write-Host '  DRIVE SPACE' -ForegroundColor Cyan
+            Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
+                $pct = if ($_.Size) { [math]::Round($_.FreeSpace * 100 / $_.Size) } else { 0 }
+                $c = if ($pct -lt 10) { 'Red' } elseif ($pct -lt 20) { 'Yellow' } else { 'Green' }
+                Write-Host ('  {0}  {1,8:N1} GB free of {2,8:N1} GB  ({3}% free)' -f $_.DeviceID, ($_.FreeSpace / 1GB), ($_.Size / 1GB), $pct) -ForegroundColor $c
+            }
+
+            $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($bat) {
+                Write-Host "`n  BATTERY" -ForegroundColor Cyan
+                Write-Host ('  Charge now     : {0}%' -f $bat.EstimatedChargeRemaining)
+                $full   = (Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1).FullChargedCapacity
+                $design = (Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue | Select-Object -First 1).DesignedCapacity
+                if ($full -and $design) {
+                    $h = [math]::Round($full * 100 / $design)
+                    $c = if ($h -lt 50) { 'Red' } elseif ($h -lt 75) { 'Yellow' } else { 'Green' }
+                    Write-Host ('  Battery health : {0}% of original capacity' -f $h) -ForegroundColor $c
+                }
+                if (Confirm-Action '  Create a detailed battery report (HTML) in C:\ITSupport?') {
+                    $file = Join-Path (Get-ReportDir) ('Battery_{0}_{1:yyyyMMdd_HHmm}.html' -f $env:COMPUTERNAME, (Get-Date))
+                    powercfg /batteryreport /output "$file" | Out-Null
+                    Write-Host "  Saved: $file" -ForegroundColor Green
+                    Start-Process $file
+                }
+            } else { Write-Host "`n  No battery (desktop PC)." -ForegroundColor DarkGray }
+        }
+    }
+
+    '14' = @{
+        Name = 'Recent crashes, blue screens & errors'
+        Run  = {
+            $since = (Get-Date).AddDays(-7)
+            Write-Host "`n  UNEXPECTED SHUTDOWNS / BLUE SCREENS (last 7 days)" -ForegroundColor Cyan
+            $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 41, 1001, 6008; StartTime = $since } -ErrorAction SilentlyContinue)
+            if ($ev.Count) {
+                $ev | Select-Object TimeCreated, @{n='What';e={ switch ($_.Id) { 41 {'Lost power / forced restart'} 6008 {'Unexpected shutdown'} 1001 {'Blue screen (BugCheck)'} } }} |
+                    Format-Table -AutoSize | Out-Host
+            } else { Write-Host '  None.' -ForegroundColor Green }
+
+            Write-Host "`n  PROGRAM CRASHES (last 7 days)" -ForegroundColor Cyan
+            $cr = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $since } -ErrorAction SilentlyContinue)
+            if ($cr.Count) {
+                $cr | ForEach-Object { [string]$_.Properties[0].Value } | Group-Object | Sort-Object Count -Descending |
+                    Select-Object -First 10 Count, @{n='Program';e={$_.Name}} | Format-Table -AutoSize | Out-Host
+            } else { Write-Host '  None.' -ForegroundColor Green }
+
+            Write-Host "`n  TOP SYSTEM ERRORS (last 24 hours)" -ForegroundColor Cyan
+            $er = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Level = 1, 2; StartTime = (Get-Date).AddDays(-1) } -ErrorAction SilentlyContinue)
+            if ($er.Count) {
+                $er | Group-Object ProviderName | Sort-Object Count -Descending | Select-Object -First 8 Count, @{n='Source';e={$_.Name}},
+                    @{n='Latest message';e={ $m = ([string]$_.Group[0].Message) -replace '\s+', ' '; if ($m.Length -gt 80) { $m.Substring(0, 80) + '...' } else { $m } }} |
+                    Format-Table -AutoSize -Wrap | Out-Host
+            } else { Write-Host '  None.' -ForegroundColor Green }
+            Write-Host ('  Last boot: {0}' -f (Get-CimInstance Win32_OperatingSystem).LastBootUpTime)
+        }
+    }
+
+    '15' = @{
+        Name = 'Group Policy update (gpupdate /force)'
+        Run  = {
+            Write-Host '  Refreshing Group Policy (can take a minute)...' -ForegroundColor Yellow
+            gpupdate /force | Out-Host
+            Write-Host '  APPLIED COMPUTER POLICIES' -ForegroundColor Cyan
+            gpresult /r /scope computer 2>$null | Select-String -Pattern 'Applied Group Policy Objects' -Context 0, 12 | Out-Host
+        }
+    }
+
+    '16' = @{
+        Name = 'Remote Desktop: turn on / off'
+        Run  = {
+            $k  = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+            $on = (Get-ItemProperty $k).fDenyTSConnections -eq 0
+            Write-Host ('  Remote Desktop is currently: {0}' -f $(if ($on) { 'ON' } else { 'OFF' })) -ForegroundColor $(if ($on) { 'Green' } else { 'Yellow' })
+            if ((Get-CimInstance Win32_OperatingSystem).Caption -match 'Home') {
+                Write-Host '  Windows Home cannot accept Remote Desktop connections.' -ForegroundColor Yellow; return
+            }
+            if ($on) {
+                if (Confirm-Action '  Turn Remote Desktop OFF?') {
+                    Set-ItemProperty $k -Name fDenyTSConnections -Value 1
+                    Disable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
+                    Write-Host '  Remote Desktop turned off.' -ForegroundColor Green
+                }
+            } elseif (Confirm-Action '  Turn Remote Desktop ON (secure sign-in required)?') {
+                Set-ItemProperty $k -Name fDenyTSConnections -Value 0
+                Set-ItemProperty "$k\WinStations\RDP-Tcp" -Name UserAuthentication -Value 1
+                Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
+                $ip = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress
+                Write-Host "  Remote Desktop turned on. Connect to: $env:COMPUTERNAME  ($ip)" -ForegroundColor Green
+            }
+        }
+    }
+
+    '17' = @{
+        Name = 'Fix clock / time sync'
+        Run  = {
+            w32tm /query /status 2>$null | Select-String 'Source|Last Successful' | ForEach-Object { Write-Host ('  ' + $_.Line.Trim()) }
+            Write-Host ('  PC time now: {0}' -f (Get-Date))
+            if (Confirm-Action '  Resync the clock now?') {
+                Start-Service w32time -ErrorAction SilentlyContinue
+                if (-not (Get-CimInstance Win32_ComputerSystem).PartOfDomain) {
+                    w32tm /config /manualpeerlist:"time.windows.com,0x9" /syncfromflags:manual /update | Out-Null
+                }
+                w32tm /resync /force | Out-Host
+                Write-Host ('  PC time now: {0}' -f (Get-Date)) -ForegroundColor Green
+            }
+        }
+    }
+
+    '18' = @{
+        Name = 'Restart Explorer (frozen taskbar / Start menu)'
+        Run  = {
+            Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 3
+            if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+            Write-Host '  Explorer restarted.' -ForegroundColor Green
+        }
+    }
+
+    '19' = @{
+        Name = 'Local users & administrators'
+        Run  = {
+            Write-Host "`n  LOCAL ACCOUNTS" -ForegroundColor Cyan
+            Get-LocalUser | Select-Object Name, Enabled, @{n='Last logon';e={$_.LastLogon}}, @{n='Password last set';e={$_.PasswordLastSet}} |
+                Format-Table -AutoSize | Out-Host
+            Write-Host '  ADMINISTRATORS GROUP' -ForegroundColor Cyan
+            try { Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | Select-Object Name, ObjectClass, PrincipalSource | Format-Table -AutoSize | Out-Host }
+            catch { net localgroup administrators | Out-Host }
+            Write-Host ('  Signed-in user: {0}' -f (Get-CimInstance Win32_ComputerSystem).UserName)
+        }
+    }
+
+    '20' = @{
+        Name = 'Save full PC report for a ticket (C:\ITSupport)'
+        Run  = {
+            Write-Host '  Collecting information (about 30 seconds)...' -ForegroundColor Yellow
+            $file = Join-Path (Get-ReportDir) ('PCReport_{0}_{1:yyyyMMdd_HHmm}.txt' -f $env:COMPUTERNAME, (Get-Date))
+            $os = Get-CimInstance Win32_OperatingSystem; $cs = Get-CimInstance Win32_ComputerSystem
+            $bios = Get-CimInstance Win32_BIOS; $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+            $serial = $bios.SerialNumber
+            if (-not $serial -or $serial -match '^(To be filled|Default string|System Serial Number|0+|None)') { $serial = (Get-CimInstance Win32_SystemEnclosure).SerialNumber }
+            & {
+                "PC REPORT  -  $env:COMPUTERNAME  -  $(Get-Date)"
+                '=' * 70
+                [pscustomobject]@{
+                    Computer = $env:COMPUTERNAME; 'Signed-in user' = $cs.UserName; Domain = $cs.Domain
+                    Manufacturer = $cs.Manufacturer; Model = $cs.Model; 'Serial number' = $serial
+                    BIOS = $bios.SMBIOSBIOSVersion; OS = "$($os.Caption) ($($os.Version))"
+                    CPU = $cpu.Name.Trim(); 'RAM GB' = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1); 'Last boot' = $os.LastBootUpTime
+                } | Format-List
+                '--- DRIVES ---'
+                Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID, @{n='Size GB';e={[math]::Round($_.Size / 1GB, 1)}}, @{n='Free GB';e={[math]::Round($_.FreeSpace / 1GB, 1)}} | Format-Table -AutoSize
+                '--- DISK HEALTH ---'
+                Get-PhysicalDisk -ErrorAction SilentlyContinue | Select-Object FriendlyName, MediaType, HealthStatus | Format-Table -AutoSize
+                '--- NETWORK ---'
+                ipconfig /all
+                '--- PRINTERS ---'
+                Get-Printer -ErrorAction SilentlyContinue | Select-Object Name, DriverName, PortName | Format-Table -AutoSize
+                '--- RECENT UPDATES ---'
+                Get-HotFix -ErrorAction SilentlyContinue | Sort-Object InstalledOn -Descending | Select-Object -First 15 HotFixID, Description, InstalledOn | Format-Table -AutoSize
+                '--- INSTALLED SOFTWARE ---'
+                Get-InstalledApps | Format-Table -AutoSize
+            } | Out-File -FilePath $file -Width 250 -Encoding UTF8
+            Write-Host "  Saved: $file" -ForegroundColor Green
+            Start-Process notepad.exe $file
+        }
+    }
 }
 
 do {
@@ -1432,8 +1770,11 @@ do {
     Write-Host '==============================' -ForegroundColor Cyan
     Write-Host '           MAIN MENU          ' -ForegroundColor Cyan
     Write-Host '==============================' -ForegroundColor Cyan
-    foreach ($k in $Tools.Keys) { Write-Host (" [{0}] {1}" -f $k, $Tools[$k].Name) }
-    Write-Host ' [Q] Quit'
+    foreach ($k in $Tools.Keys) {
+        if ($k -eq '7') { Write-Host ' ---------- Everyday IT support ----------' -ForegroundColor DarkGray }
+        Write-Host (" [{0,2}] {1}" -f $k, $Tools[$k].Name)
+    }
+    Write-Host ' [ Q] Quit'
     Write-Host
     $choice = ([string](Read-Host 'Select an option')).Trim().ToUpper()
 
