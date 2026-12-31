@@ -7,7 +7,10 @@
 #    Run  = a scriptblock { ... }
 #  Big scripts are kept as text in $Code_xxx below and run with Invoke-Tool,
 #  exactly the way their original .cmd launchers ran them.
+#  Every tool run is logged to C:\ITSupport\log.txt on the PC.
 # ===========================================================================
+
+$MenuVersion = '2026-12-31'   # change this date whenever you edit the menu
 
 function Wait-Menu { Write-Host; Read-Host 'Press Enter to return to the menu' | Out-Null }
 function Invoke-Tool([string]$Code) { & ([scriptblock]::Create($Code)) }
@@ -28,6 +31,20 @@ function Get-InstalledApps {
         Where-Object { $_.DisplayName -and -not $_.SystemComponent } |
         Select-Object @{n='Name';e={$_.DisplayName}}, @{n='Version';e={$_.DisplayVersion}}, Publisher, @{n='Installed';e={$_.InstallDate}} |
         Sort-Object Name -Unique
+}
+function Write-Log([string]$Text) {
+    try {
+        $line = '{0:yyyy-MM-dd HH:mm:ss} | {1} | {2} | {3}' -f (Get-Date), $env:COMPUTERNAME, [Security.Principal.WindowsIdentity]::GetCurrent().Name, $Text
+        Add-Content -Path (Join-Path (Get-ReportDir) 'log.txt') -Value $line -ErrorAction Stop
+    } catch {}
+}
+# The person signed in at the PC (may differ from the admin account running this)
+function Get-SignedInUser {
+    $u = (Get-CimInstance Win32_ComputerSystem).UserName
+    if (-not $u) { return $null }
+    try { $sid = ([Security.Principal.NTAccount]$u).Translate([Security.Principal.SecurityIdentifier]).Value } catch { return $null }
+    $p = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction SilentlyContinue
+    [pscustomobject]@{ Name = $u; SID = $sid; Profile = $p.LocalPath; IsMe = ($sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) }
 }
 
 # ----------------------------- Windows 11 Quick Check ----------------------
@@ -769,26 +786,19 @@ Write-Host '  For best results, restart your PC now (Start > Power > Restart).' 
 
 # ----------------------------- Rename User and Join Domain -----------------
 $Code_JoinDomain = @'
-# ======================= SETTINGS (edit here) =======================
-$NewUserName = 'Crusader'
-$DomainName  = 'crusader.pri'
-# Computer names: CPL-LOCATION-DEPT-NUMBER, e.g. CPL-HQ-IT-0003 (Windows allows at most 15 characters).
-# The technician picks the location and department; the number is chosen automatically
-# as the next free number for that location + department on the domain.
-$Locations = [ordered]@{
-    HQ = 'Head office';  OS = 'Outstation';   IKJ = 'Ikeja';   PH = 'Port Harcourt'; ABJ = 'Abuja'
-    KD = 'Kaduna';       KAN = 'Kano';        EDO = 'Edo (Benin)'; CAL = 'Calabar';  AWK = 'Awka'
-    BAU = 'Bauchi';      ABIA = 'Abia';       AKR = 'Akure'
-}
-$Departments = [ordered]@{
-    MKT  = 'Marketing';        CONT = 'Contributions';  CUS = 'Customer Service'; CC = 'Customer Care'
-    IT   = 'IT';               BEN  = 'Benefits';       INV = 'Investments';      FIN = 'Finance'
-    HR   = 'Human Resources';  RSK  = 'Risk';           AUD = 'Audit';            INTC = 'Internal Control'
-    COMP = 'Compliance';       LEG  = 'Legal';          COMMS = 'Communications'; MD = "MD's Office"
-}
-$NumberDigits = 4    # e.g. 0012. Fewer digits are used automatically if the name would pass 15 characters.
-# The password is typed in when the script runs (entered twice to confirm).
-# ====================================================================
+# ======================= OPTIONAL DEFAULTS (edit here) =======================
+# Works for any organization. Anything left blank is asked when the tool starts
+# (with a suggestion detected from the PC/network), and can be changed with S in the menu.
+$script:NewUserName = ''   # local account to rename to / create, e.g. 'ITAdmin'   ('' = ask)
+$script:DomainName  = ''   # Active Directory domain, e.g. 'contoso.local'         ('' = ask/detect)
+$script:NamePrefix  = ''   # first part of computer names, e.g. 'ABC'              ('' = ask, may stay empty)
+# Optional code lists shown as numbered choices when building a computer name.
+# Leave empty to type any code (e.g. HQ, IT). Example:  $Locations = [ordered]@{ HQ = 'Head office'; BR1 = 'Branch 1' }
+$Locations    = [ordered]@{}
+$Departments  = [ordered]@{}
+$NumberDigits = 4      # e.g. 0012. Fewer digits are used automatically if the name would pass 15 characters.
+# Passwords are always typed in when the script runs - never stored here.
+# ==============================================================================
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.DirectoryServices.AccountManagement
@@ -911,25 +921,81 @@ function Get-NewPassword {
 
 function Get-State {
     $script:cs   = Get-CimInstance Win32_ComputerSystem
-    $script:acct = Get-LocalUser -Name $NewUserName -ErrorAction SilentlyContinue
-    $script:onDomain = ($script:cs.PartOfDomain -and $script:cs.Domain -ieq $DomainName)
+    $script:acct = if ($NewUserName) { Get-LocalUser -Name $NewUserName -ErrorAction SilentlyContinue } else { $null }
+    $script:onDomain = ($DomainName -and $script:cs.PartOfDomain -and $script:cs.Domain -ieq $DomainName)
 }
 
-# Returns '' if the computer name follows the convention, otherwise the reason it does not
-function Test-PcName([string]$Name) {
+# Returns '' if the name is a valid Windows computer name, otherwise the reason it is not
+function Test-NameValid([string]$Name) {
     if (-not $Name) { return 'No name entered.' }
     if ($Name.Length -gt 15) { return ('It is {0} characters - Windows allows at most 15.' -f $Name.Length) }
-    $p = $Name.ToUpper().Split('-')
-    if ($p.Count -ne 4 -or $p[0] -ne 'CPL' -or $p[3] -notmatch '^[A-Z0-9]{1,6}$') {
-        return 'It does not follow the format CPL-LOCATION-DEPT-NUMBER (e.g. CPL-HQ-IT-0003).'
-    }
-    if (-not $Locations.Contains($p[1]))   { return ("'{0}' is not one of the location codes." -f $p[1]) }
-    if (-not $Departments.Contains($p[2])) { return ("'{0}' is not one of the department codes." -f $p[2]) }
+    if ($Name -notmatch '^[A-Za-z0-9-]+$') { return 'Use only letters, numbers and hyphens (-).' }
+    if ($Name -match '^\d+$') { return 'It cannot be only numbers.' }
+    if ($Name.StartsWith('-') -or $Name.EndsWith('-')) { return 'It cannot start or end with a hyphen.' }
     return ''
 }
 
+# Returns '' if the computer name looks deliberately chosen, otherwise the reason it needs renaming
+function Test-PcName([string]$Name) {
+    $why = Test-NameValid $Name
+    if ($why) { return $why }
+    if ($Name -match '^(DESKTOP|LAPTOP|WIN|PC|USER)-[A-Z0-9]{4,}$') { return 'It still has the random name Windows gave it.' }
+    if ($NamePrefix -and -not $Name.ToUpper().StartsWith($NamePrefix.ToUpper() + '-')) { return ("It does not start with the prefix '{0}-'." -f $NamePrefix) }
+    return ''
+}
+
+# Best guess for this PC's domain: current domain, then the network's DNS suffix
+function Get-SuggestedDomain {
+    $c = Get-CimInstance Win32_ComputerSystem
+    if ($c.PartOfDomain) { return $c.Domain }
+    $sfx = @(Get-DnsClient -ErrorAction SilentlyContinue | Where-Object { $_.ConnectionSpecificSuffix } | ForEach-Object { $_.ConnectionSpecificSuffix } | Select-Object -Unique)
+    foreach ($s in $sfx) {
+        if (Resolve-DnsName -Name ("_ldap._tcp.dc._msdcs.{0}" -f $s) -Type SRV -DnsOnly -ErrorAction SilentlyContinue) { return $s }
+    }
+    if ($sfx.Count) { return $sfx[0] }
+    return ''
+}
+
+# Ask for a value, showing a suggestion; Enter keeps the suggestion ('-' clears it)
+function Read-Setting([string]$Prompt, [string]$Suggest) {
+    $hint = if ($Suggest) { "Enter = $Suggest, - = none" } else { 'Enter = none' }
+    $a = ([string](Read-Host ("  {0} ({1})" -f $Prompt, $hint))).Trim()
+    if ($a -eq '-') { return '' }
+    if (-not $a) { return $Suggest }
+    return $a
+}
+
+function Set-Settings([switch]$All) {
+    Write-Header 'SETTINGS FOR THIS PC'
+    Write-Info 'These are only used for this run. Press Enter to accept a suggestion.'
+    Write-Host ''
+    if ($All -or -not $script:DomainName) {
+        $sug = if ($script:DomainName) { $script:DomainName } else { Get-SuggestedDomain }
+        $script:DomainName = Read-Setting 'Domain to join (e.g. contoso.local)' $sug
+    }
+    if ($All -or -not $script:NewUserName) {
+        $script:NewUserName = Read-Setting 'Local account name to rename to / create' $script:NewUserName
+    }
+    if ($All -or -not $script:NamePrefix) {
+        $sug = $script:NamePrefix
+        if (-not $sug -and $env:COMPUTERNAME -match '^([A-Z0-9]{2,6})-' -and $env:COMPUTERNAME -notmatch '^(DESKTOP|LAPTOP|WIN)-') { $sug = $Matches[1] }
+        $script:NamePrefix = (Read-Setting 'Computer name prefix (e.g. ABC for ABC-HQ-IT-0001)' $sug).ToUpper()
+    }
+    $script:domainCred = $null
+}
+
 # Numbered list; the user types a number or a code. Enter = $Default ('' = skip)
+# With an empty list, any short code can be typed.
 function Read-FromList([string]$Title, $Map, [string]$Default) {
+    if ($Map.Count -eq 0) {
+        $hint = if ($Default) { "Enter = $Default" } else { 'Enter = none' }
+        while ($true) {
+            $a = ([string](Read-Host ("  {0} code, e.g. HQ or IT ({1})" -f $Title.TrimEnd(':'), $hint))).Trim().ToUpper()
+            if (-not $a) { return $Default }
+            if ($a -match '^[A-Z0-9]{1,6}$') { return $a }
+            Write-Err 'Use 1-6 letters or numbers.'
+        }
+    }
     $keys = @($Map.Keys)
     Write-Host ('  ' + $Title) -ForegroundColor White
     for ($i = 0; $i -lt $keys.Count; $i += 2) {
@@ -952,7 +1018,7 @@ function Read-FromList([string]$Title, $Map, [string]$Default) {
 $script:domainCred = $null
 function Get-DomainCred([string]$Why) {
     if ($script:domainCred) { return $script:domainCred }
-    Write-Host ('  Enter a domain account allowed to join PCs (e.g. CRUSADER\admin) {0}.' -f $Why) -ForegroundColor White
+    Write-Host ('  Enter a domain account allowed to join PCs (e.g. {0}\admin) {1}.' -f ($DomainName.Split('.')[0].ToUpper()), $Why) -ForegroundColor White
     try { $script:domainCred = Get-Credential -Message ("Domain account for {0}" -f $DomainName) } catch {}
     return $script:domainCred
 }
@@ -975,8 +1041,13 @@ function Get-DomainComputerNames([string]$Prefix, $Cred) {
 
 # Next free name: highest number in use for this location + department, plus 1.
 # Also skips any name that still has a DNS record (old PCs that were removed from AD but not DNS).
+function Get-NamePrefix([string]$Loc, [string]$Dept) {
+    $parts = @($NamePrefix, $Loc, $Dept) | Where-Object { $_ }
+    if (-not $parts) { return '' }
+    return (($parts -join '-') + '-').ToUpper()
+}
 function New-PcName([string]$Loc, [string]$Dept, [string[]]$Taken) {
-    $prefix = "CPL-$Loc-$Dept-"
+    $prefix = Get-NamePrefix $Loc $Dept
     $digits = [Math]::Min($NumberDigits, 15 - $prefix.Length)
     if ($digits -lt 1) { return $null }
     $max = 0
@@ -987,7 +1058,7 @@ function New-PcName([string]$Loc, [string]$Dept, [string[]]$Taken) {
         $cand = $prefix + $n.ToString().PadLeft($digits, '0')
         if ($cand.Length -gt 15) { return $null }
         $inDns = $null
-        try { $inDns = Resolve-DnsName ("{0}.{1}" -f $cand, $DomainName) -DnsOnly -QuickTimeout -ErrorAction Stop } catch {}
+        if ($DomainName) { try { $inDns = Resolve-DnsName ("{0}.{1}" -f $cand, $DomainName) -DnsOnly -QuickTimeout -ErrorAction Stop } catch {} }
         if (($Taken -notcontains $cand) -and -not $inDns) { return $cand }
         $n++
     }
@@ -1005,21 +1076,33 @@ $os = Get-CimInstance Win32_OperatingSystem
 $restartNeeded = $false
 $newPcName  = $null     # name chosen in item 3, applied together with the domain join (one restart)
 $lastResult = @{}       # item number -> result from earlier in this session
-$StepNames  = @{
-    1 = "Rename local user to '$NewUserName'"
-    2 = "Set password for '$NewUserName'"
-    3 = 'Computer name (CPL-LOCATION-DEPT-NUMBER)'
-    4 = "Join domain $DomainName"
+function Update-StepNames {
+    $u = if ($NewUserName) { "'$NewUserName'" } else { '(no name set)' }
+    $pfx = if ($NamePrefix) { "$NamePrefix-..." } else { 'choose or type' }
+    $d = if ($DomainName) { $DomainName } else { '(no domain set)' }
+    $script:StepNames = @{
+        1 = "Rename local user to $u"
+        2 = "Set password for $u"
+        3 = "Computer name ($pfx)"
+        4 = "Join domain $d"
+    }
 }
+
+# First run: ask for anything not filled in above
+Clear-Host
+Set-Settings
+Update-StepNames
 
 # What each item needs right now: @(State, note). State = OK / NEEDED / OPTIONAL / BLOCKED
 function Get-ItemStatus([int]$n) {
     Get-State
     if ($n -eq 1) {
+        if (-not $NewUserName) { return @('BLOCKED', 'No local account name - press S to set one') }
         if ($script:acct) { return @('OK', "Account '$NewUserName' exists") }
         return @('NEEDED', "No '$NewUserName' account yet")
     }
     if ($n -eq 2) {
+        if (-not $NewUserName) { return @('BLOCKED', 'No local account name - press S to set one') }
         if (-not $script:acct) { return @('BLOCKED', 'Do item 1 first') }
         if ([string]$lastResult[2] -match '^Done|^Already') { return @('OK', 'Set in this session') }
         if ($lastResult[1] -eq 'Done (new account created)') { return @('OK', 'Set when the account was created') }
@@ -1031,11 +1114,13 @@ function Get-ItemStatus([int]$n) {
         if ($newPcName) { return @('OK', "Will become $newPcName with the domain join") }
         $p  = Get-PendingPcName
         $nm = if ($p) { $p } else { $env:COMPUTERNAME }
-        if (-not (Test-PcName $nm)) { return @('OK', $(if ($p) { "$nm (after restart)" } else { $nm })) }
-        return @('NEEDED', "$nm does not follow the convention")
+        $why = Test-PcName $nm
+        if (-not $why) { return @('OK', $(if ($p) { "$nm (after restart)" } else { $nm })) }
+        return @('NEEDED', "$nm - $why")
     }
     if ($n -eq 4) {
         if (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\JoinDomain') { return @('OK', 'Joined - restart to finish') }
+        if (-not $DomainName) { return @('BLOCKED', 'No domain set - press S to set one') }
         if ($script:onDomain) { return @('OK', "Joined to $DomainName") }
         if ($os.Caption -match 'Home') { return @('BLOCKED', 'Windows Home cannot join a domain') }
         return @('NEEDED', $(if ($script:cs.PartOfDomain) { "On $($script:cs.Domain) - not $DomainName" } else { 'Not joined (workgroup)' }))
@@ -1068,6 +1153,8 @@ while ($true) {
     Write-Host ('  Computer name  : {0}' -f $env:COMPUTERNAME)
     Write-Host ('  Signed-in user : {0}' -f $cs.UserName)
     Write-Host ('  Domain status  : {0}' -f $(if ($cs.PartOfDomain) { "Joined to $($cs.Domain)" } else { 'Not joined (workgroup)' }))
+    Write-Info ('Settings: domain = {0} | local account = {1} | name prefix = {2}   (S to change)' -f `
+        $(if ($DomainName) { $DomainName } else { '-' }), $(if ($NewUserName) { $NewUserName } else { '-' }), $(if ($NamePrefix) { $NamePrefix } else { '-' }))
     Write-Host ''
     $status = @{}
     foreach ($n in 1..4) {
@@ -1079,13 +1166,14 @@ while ($true) {
     }
     if ($restartNeeded) { Write-Host ''; Write-Warn 'A restart is needed to finish the changes made so far (you will be asked when you quit).' }
     Write-Host ''
-    Write-Host '  Enter the numbers to run (e.g. 3,4),  A = everything marked NEEDED,  Q = quit.' -ForegroundColor White
+    Write-Host '  Enter the numbers to run (e.g. 3,4),  A = everything marked NEEDED,  S = settings,  Q = quit.' -ForegroundColor White
 
     # ---------- Read the choice ----------
-    $runAll = $false; $quit = $false; $queue = New-Object System.Collections.Generic.List[int]
+    $runAll = $false; $quit = $false; $settings = $false; $queue = New-Object System.Collections.Generic.List[int]
     while ($true) {
         $ans = ([string](Read-Host '  Your choice')).Trim().ToUpper()
         if (-not $ans -or $ans -eq 'Q') { $quit = $true; break }
+        if ($ans -eq 'S') { $settings = $true; break }
         if ($ans -eq 'A') { $runAll = $true; foreach ($n in 1..4) { $queue.Add($n) }; break }
         $bad = @(); $nums = @()
         foreach ($part in ($ans -split '[,\s]+' | Where-Object { $_ })) {
@@ -1093,11 +1181,15 @@ while ($true) {
             if ([int]::TryParse($part, [ref]$n) -and $n -ge 1 -and $n -le 4) { if ($nums -notcontains $n) { $nums += $n } } else { $bad += $part }
         }
         if ($bad.Count -eq 0 -and $nums.Count) { foreach ($n in ($nums | Sort-Object)) { $queue.Add($n) }; break }
-        Write-Err 'Use numbers 1-4 (e.g. 3,4), A or Q.'
+        Write-Err 'Use numbers 1-4 (e.g. 3,4), A, S or Q.'
     }
     if ($quit) { break }
+    if ($settings) {
+        if ($newPcName) { Write-Warn ("The chosen name '{0}' is cleared - pick it again after changing settings." -f $newPcName); $newPcName = $null }
+        Set-Settings -All; Update-StepNames; continue
+    }
     if ($runAll -and -not @($status.Values | Where-Object { $_[0] -eq 'NEEDED' }).Count) {
-        Write-Ok 'Nothing is needed - everything already meets the conventions.'
+        Write-Ok 'Nothing is needed - everything is already set up.'
         Write-Host ''; Write-Host '  Press any key to return to the menu...' -ForegroundColor DarkGray; [void][Console]::ReadKey($true)
         continue
     }
@@ -1114,6 +1206,18 @@ while ($true) {
         }
         Get-State
         Write-Header ('{0}. {1}' -f $n, $StepNames[$n])
+
+        # Ask for a missing setting right when it is needed
+        if ($n -le 2 -and -not $NewUserName) {
+            $script:NewUserName = Read-Setting 'Local account name to rename to / create' ''
+            Update-StepNames; Get-State
+            if (-not $NewUserName) { Write-Warn 'No account name entered - skipped.'; $results[$n] = 'Skipped - no account name'; $lastResult[$n] = $results[$n]; continue }
+        }
+        if ($n -eq 4 -and -not $DomainName) {
+            $script:DomainName = Read-Setting 'Domain to join (e.g. contoso.local)' (Get-SuggestedDomain)
+            Update-StepNames; Get-State
+            if (-not $DomainName) { Write-Warn 'No domain entered - skipped.'; $results[$n] = 'Skipped - no domain'; $lastResult[$n] = $results[$n]; continue }
+        }
 
         # ---------------- 1. Rename local user ----------------
         if ($n -eq 1) {
@@ -1223,38 +1327,65 @@ while ($true) {
             $why = Test-PcName $curName
             $go = $true
             if (-not $why) {
-                Write-Ok 'The name already follows CPL-LOCATION-DEPT-NUMBER.'
-                $go = Read-YesNo '  Rename it anyway (e.g. wrong department)? (Y/N): '
+                Write-Ok 'The current name looks fine.'
+                $go = Read-YesNo '  Rename it anyway? (Y/N): '
                 if (-not $go) { $results[$n] = 'Already done' }
             } else { Write-Warn ('Needs renaming: ' + $why) }
 
             while ($go) {
                 Write-Host ''
-                $loc = Read-FromList 'Location:' $Locations 'HQ'
-                Write-Host ''
-                $dept = Read-FromList 'Department:' $Departments ''
-                if (-not $dept) { $results[$n] = 'Skipped'; break }
-                $prefix = "CPL-$loc-$dept-"
+                Write-Host '  How do you want to name this PC?' -ForegroundColor White
+                Write-Host '   1. Type the name myself'
+                Write-Host ('   2. Build it from codes + the next free number (e.g. {0}HQ-IT-0004)' -f $(if ($NamePrefix) { "$NamePrefix-" } else { '' }))
+                $mode = 'x'
+                while ($mode -notin @('1', '2', '')) { $mode = ([string](Read-Host '  Choice (Enter = 2)')).Trim() }
+                $cred = $null
 
-                $cred = Get-DomainCred 'to check which names are already taken'
-                if (-not $cred) { Write-Warn 'No credentials entered - computer not renamed.'; $results[$n] = 'Skipped - no credentials'; break }
-                Write-Host ('  Checking the domain for existing {0}... names' -f $prefix) -NoNewline
-                $taken = Get-DomainComputerNames $prefix $cred
-                if ($null -eq $taken) {
-                    Write-Host ' failed.' -ForegroundColor Red
-                    Write-Err $script:adError
-                    Write-Warn "Check the username and password, and that this PC's DNS is the domain controller's IP."
-                    $script:domainCred = $null
-                    if (Read-YesNo '  Try again? (Y/N): ') { continue }
-                    $results[$n] = 'Failed - could not read the domain'; break
+                if ($mode -eq '1') {
+                    $nn = ([string](Read-Host '  New computer name (Enter = skip)')).Trim().ToUpper()
+                    if (-not $nn) { $results[$n] = 'Skipped'; break }
+                    $bad = Test-NameValid $nn
+                    if ($bad) { Write-Err $bad; continue }
+                    if ($DomainName -and (Resolve-DnsName ("{0}.{1}" -f $nn, $DomainName) -DnsOnly -QuickTimeout -ErrorAction SilentlyContinue)) {
+                        Write-Warn ("A computer named '{0}' already exists on the network." -f $nn)
+                        if (-not (Read-YesNo '  Use this name anyway? (Y/N): ')) { continue }
+                    }
+                    if ($onDomain) {
+                        $cred = Get-DomainCred 'to rename this PC on the domain'
+                        if (-not $cred) { Write-Warn 'No credentials entered - computer not renamed.'; $results[$n] = 'Skipped - no credentials'; break }
+                    }
+                } else {
+                    Write-Host ''
+                    $loc = Read-FromList 'Location:' $Locations ''
+                    $dept = Read-FromList 'Department:' $Departments ''
+                    $prefix = Get-NamePrefix $loc $dept
+                    if (-not $prefix) { Write-Err 'Enter at least a prefix (S in the menu), a location or a department.'; continue }
+
+                    $taken = @()
+                    if ($DomainName) {
+                        $cred = Get-DomainCred 'to check which names are already taken'
+                        if (-not $cred) { Write-Warn 'No credentials entered - computer not renamed.'; $results[$n] = 'Skipped - no credentials'; break }
+                        Write-Host ('  Checking the domain for existing {0}... names' -f $prefix) -NoNewline
+                        $taken = Get-DomainComputerNames $prefix $cred
+                        if ($null -eq $taken) {
+                            Write-Host ' failed.' -ForegroundColor Red
+                            Write-Err $script:adError
+                            Write-Warn "Check the domain name, username and password, and that this PC's DNS is the domain controller's IP."
+                            $script:domainCred = $null
+                            if (Read-YesNo '  Try again? (Y/N): ') { continue }
+                            $results[$n] = 'Failed - could not read the domain'; break
+                        }
+                        Write-Host (' {0} in use.' -f $taken.Count) -ForegroundColor Green
+                    } else {
+                        Write-Info 'No domain set - numbering starts at 1 and is not checked against a domain.'
+                    }
+
+                    $nn = New-PcName $loc $dept $taken
+                    if (-not $nn) { Write-Err ("{0}... is too long for a computer name (max 15 characters) - use shorter codes." -f $prefix); continue }
                 }
-                Write-Host (' {0} in use.' -f $taken.Count) -ForegroundColor Green
-
-                $nn = New-PcName $loc $dept $taken
-                if (-not $nn) { Write-Err ("{0}... is too long for a computer name (max 15 characters) - choose again." -f $prefix); continue }
                 Write-Host ''
                 Write-Host ('  New computer name: {0}' -f $nn) -ForegroundColor Cyan
-                if (-not (Read-YesNo '  Use this name? (Y = yes, N = choose location/department again): ')) { continue }
+                if (-not (Read-YesNo '  Use this name? (Y = yes, N = choose again): ')) { continue }
 
                 if ($onDomain) {
                     # Already on the domain: rename straight away with the domain account
@@ -1299,7 +1430,7 @@ while ($true) {
             } else {
                 if ($cs.PartOfDomain) { Write-Warn ("This PC is currently joined to {0}. Joining {1} will move it." -f $cs.Domain, $DomainName) }
                 if (-not $newPcName -and (Test-PcName $env:COMPUTERNAME)) {
-                    Write-Warn ("The computer name '{0}' does not follow the convention - it will join with this name." -f $env:COMPUTERNAME)
+                    Write-Warn ("The computer name '{0}' needs renaming ({1}) - it will join with this name." -f $env:COMPUTERNAME, (Test-PcName $env:COMPUTERNAME))
                     if (Read-YesNo '  Choose a proper name first (item 3)? (Y/N): ') { $queue.Insert($qi, 4); $queue.Insert($qi, 3); $results[$n] = 'Moved after item 3'; continue }
                 }
 
@@ -1763,6 +1894,199 @@ $Tools = [ordered]@{
             Start-Process notepad.exe $file
         }
     }
+
+    '21' = @{
+        Name = 'Install common apps (winget)'
+        Run  = {
+            if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+                Write-Host '  winget is not available on this PC. Install or update "App Installer" from the Microsoft Store, then try again.' -ForegroundColor Yellow; return
+            }
+            $catalog = @(
+                @('Google Chrome', 'Google.Chrome'), @('Mozilla Firefox', 'Mozilla.Firefox'), @('7-Zip', '7zip.7zip'),
+                @('Adobe Acrobat Reader', 'Adobe.Acrobat.Reader.64-bit'), @('VLC media player', 'VideoLAN.VLC'), @('Notepad++', 'Notepad++.Notepad++'),
+                @('AnyDesk', 'AnyDesk.AnyDesk'), @('TeamViewer', 'TeamViewer.TeamViewer'), @('Zoom', 'Zoom.Zoom'),
+                @('Microsoft Teams', 'Microsoft.Teams'), @('Java Runtime (JRE)', 'Oracle.JavaRuntimeEnvironment'), @('WinRAR', 'RARLab.WinRAR')
+            )
+            for ($i = 0; $i -lt $catalog.Count; $i += 2) {
+                $line = '   {0,2}. {1,-24}' -f ($i + 1), $catalog[$i][0]
+                if ($i + 1 -lt $catalog.Count) { $line += '   {0,2}. {1}' -f ($i + 2), $catalog[$i + 1][0] }
+                Write-Host $line
+            }
+            Write-Host '  Type numbers (e.g. 1,3,4), or a program name to search for anything else. Enter = cancel.' -ForegroundColor White
+            $a = ([string](Read-Host '  Your choice')).Trim()
+            if (-not $a) { return }
+            $ids = @()
+            if ($a -match '^[\d,\s]+$') {
+                foreach ($p in ($a -split '[,\s]+' | Where-Object { $_ })) {
+                    $k = [int]$p
+                    if ($k -ge 1 -and $k -le $catalog.Count) { $ids += , $catalog[$k - 1] }
+                }
+            } else {
+                winget search --name "$a" --accept-source-agreements | Out-Host
+                $id = ([string](Read-Host '  Type the Id to install (from the Id column, Enter = cancel)')).Trim()
+                if ($id) { $ids += , @($id, $id) }
+            }
+            foreach ($app in $ids) {
+                Write-Host ("`n  Installing {0}..." -f $app[0]) -ForegroundColor Yellow
+                winget install --id $app[1] -e --silent --accept-package-agreements --accept-source-agreements
+                if ($LASTEXITCODE -eq 0) { Write-Host ('  {0}: installed.' -f $app[0]) -ForegroundColor Green; Write-Log ('Installed ' + $app[1]) }
+                else { Write-Host ('  {0}: not installed (code {1}) - it may already be installed.' -f $app[0], $LASTEXITCODE) -ForegroundColor Yellow }
+            }
+        }
+    }
+
+    '22' = @{
+        Name = 'BitLocker status & recovery key'
+        Run  = {
+            $vols = @(Get-BitLockerVolume -ErrorAction SilentlyContinue)
+            if (-not $vols.Count) { Write-Host '  BitLocker tools not available here (e.g. Windows Home). Showing basic status:' -ForegroundColor Yellow; manage-bde -status | Out-Host; return }
+            foreach ($v in $vols) {
+                $c = if ($v.ProtectionStatus -eq 'On') { 'Green' } else { 'Yellow' }
+                Write-Host ("`n  {0}  {1}, {2}% encrypted, protection {3}" -f $v.MountPoint, $v.VolumeStatus, $v.EncryptionPercentage, $v.ProtectionStatus) -ForegroundColor $c
+                foreach ($k in @($v.KeyProtector | Where-Object { $_.KeyProtectorType -eq 'RecoveryPassword' })) {
+                    Write-Host ('     Key ID       : {0}' -f $k.KeyProtectorId)
+                    Write-Host ('     Recovery key : {0}' -f $k.RecoveryPassword) -ForegroundColor Green
+                }
+            }
+            $os = $vols | Where-Object { $_.MountPoint -eq $env:SystemDrive } | Select-Object -First 1
+            $rp = @($os.KeyProtector | Where-Object { $_.KeyProtectorType -eq 'RecoveryPassword' })
+            if ($os -and $rp.Count -and (Get-CimInstance Win32_ComputerSystem).PartOfDomain) {
+                if (Confirm-Action ("`n  Back up the {0} recovery key to Active Directory?" -f $env:SystemDrive)) {
+                    try { Backup-BitLockerKeyProtector -MountPoint $env:SystemDrive -KeyProtectorId $rp[0].KeyProtectorId -ErrorAction Stop | Out-Null; Write-Host '  Backed up to AD.' -ForegroundColor Green; Write-Log 'BitLocker key backed up to AD' }
+                    catch { Write-Host ('  Backup failed: ' + $_.Exception.Message) -ForegroundColor Red }
+                }
+            }
+        }
+    }
+
+    '23' = @{
+        Name = 'Office / Outlook repair'
+        Run  = {
+            Write-Host '   1. Quick repair Office (offline, a few minutes)'
+            Write-Host '   2. Online repair Office (reinstalls Office, needs internet, 30+ minutes)'
+            Write-Host '   3. Open Outlook in safe mode (no add-ins)'
+            Write-Host '   4. Open Mail settings (add a new Outlook profile)'
+            $c = ([string](Read-Host '  Choice (Enter = cancel)')).Trim()
+            if ($c -in @('1', '2')) {
+                $exe = "$env:CommonProgramFiles\Microsoft Shared\ClickToRun\OfficeClickToRun.exe"
+                if (-not (Test-Path $exe)) { Write-Host '  Microsoft 365 / Click-to-Run Office was not found on this PC.' -ForegroundColor Yellow; return }
+                $cfg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration' -ErrorAction SilentlyContinue
+                $plat = if ($cfg.Platform) { $cfg.Platform } else { 'x64' }
+                $cult = if ($cfg.ClientCulture) { $cfg.ClientCulture } else { 'en-us' }
+                $type = if ($c -eq '1') { 'QuickRepair' } else { 'FullRepair' }
+                Write-Host '  Office apps will be closed. Starting repair...' -ForegroundColor Yellow
+                Start-Process $exe -ArgumentList "scenario=Repair platform=$plat culture=$cult forceappshutdown=True RepairType=$type DisplayLevel=True"
+                Write-Log "Office $type started"
+            } elseif ($c -eq '3') {
+                Start-Process outlook.exe -ArgumentList '/safe' -ErrorAction SilentlyContinue
+                Write-Host '  If Outlook works in safe mode, an add-in is the problem (File > Options > Add-ins).' -ForegroundColor DarkGray
+            } elseif ($c -eq '4') {
+                Get-Process outlook -ErrorAction SilentlyContinue | Stop-Process -Force
+                Start-Process control.exe -ArgumentList 'mlcfg32.cpl'
+                Write-Host '  In the Mail window: Show Profiles > Add, then set "Always use this profile" to the new one.' -ForegroundColor DarkGray
+            }
+        }
+    }
+
+    '24' = @{
+        Name = 'Clear Teams / OneDrive cache (sign-in & sync problems)'
+        Run  = {
+            $u = Get-SignedInUser
+            if (-not $u -or -not $u.Profile) { Write-Host '  Could not find the signed-in user.' -ForegroundColor Yellow; return }
+            Write-Host ('  Signed-in user: {0}' -f $u.Name)
+            if (Confirm-Action '  Close Teams and clear its cache?') {
+                Get-Process ms-teams, Teams -ErrorAction SilentlyContinue | Stop-Process -Force
+                Start-Sleep -Seconds 2
+                $paths = (Join-Path $u.Profile 'AppData\Local\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams'),
+                         (Join-Path $u.Profile 'AppData\Roaming\Microsoft\Teams')
+                foreach ($p in $paths) { if (Test-Path $p) { Remove-Item "$p\*" -Recurse -Force -ErrorAction SilentlyContinue; Write-Host "  Cleared $p" -ForegroundColor Green } }
+                Write-Host '  Done - open Teams again (first start is slower).' -ForegroundColor Green
+                Write-Log 'Teams cache cleared'
+            }
+            if (Confirm-Action '  Reset OneDrive (re-syncs, files are kept)?') {
+                $od = Join-Path $u.Profile 'AppData\Local\Microsoft\OneDrive\onedrive.exe'
+                if (-not (Test-Path $od)) { $od = "$env:ProgramFiles\Microsoft OneDrive\onedrive.exe" }
+                if (-not (Test-Path $od)) { Write-Host '  OneDrive not found.' -ForegroundColor Yellow }
+                elseif ($u.IsMe) { Start-Process $od -ArgumentList '/reset'; Write-Host '  OneDrive is resetting - it restarts by itself in a few minutes.' -ForegroundColor Green; Write-Log 'OneDrive reset' }
+                else { Write-Host ('  Ask the user to press Win+R and run:  "{0}" /reset' -f $od) -ForegroundColor Yellow }
+            }
+        }
+    }
+
+    '25' = @{
+        Name = 'Map a network drive / add a network printer'
+        Run  = {
+            Write-Host '   1. Map a network drive (for the signed-in user)'
+            Write-Host '   2. Add a shared printer (\\server\printer) for all users'
+            Write-Host '   3. Add a printer by IP address'
+            $c = ([string](Read-Host '  Choice (Enter = cancel)')).Trim()
+            if ($c -eq '1') {
+                $u = Get-SignedInUser
+                if (-not $u) { Write-Host '  Could not find the signed-in user.' -ForegroundColor Yellow; return }
+                $path = ([string](Read-Host '  Share path, e.g. \\fileserver\shared')).Trim()
+                if ($path -notmatch '^\\\\[^\\]+\\.+') { Write-Host '  That is not a \\server\share path.' -ForegroundColor Yellow; return }
+                $letter = ([string](Read-Host '  Drive letter, e.g. S')).Trim().TrimEnd(':').ToUpper()
+                if ($letter -notmatch '^[D-Z]$') { Write-Host '  Use one letter from D to Z.' -ForegroundColor Yellow; return }
+                if (-not (Test-Path $path -ErrorAction SilentlyContinue)) { Write-Host '  Warning: this PC cannot reach that share right now.' -ForegroundColor Yellow }
+                $key = "Registry::HKEY_USERS\$($u.SID)\Network\$letter"
+                if (-not (Test-Path "Registry::HKEY_USERS\$($u.SID)")) { Write-Host '  The user''s settings are not loaded - ask them to sign in first.' -ForegroundColor Yellow; return }
+                New-Item -Path $key -Force | Out-Null
+                Set-ItemProperty $key -Name RemotePath -Value $path
+                Set-ItemProperty $key -Name UserName -Value ''
+                Set-ItemProperty $key -Name ProviderName -Value 'Microsoft Windows Network'
+                Set-ItemProperty $key -Name ProviderType -Value 0x20000 -Type DWord
+                Set-ItemProperty $key -Name ConnectionType -Value 1 -Type DWord
+                Set-ItemProperty $key -Name DeferFlags -Value 4 -Type DWord
+                if ($u.IsMe) { cmd /c "net use ${letter}: `"$path`" /persistent:yes" 2>&1 | Out-Null }
+                Write-Host ('  {0}: -> {1} saved for {2}. It appears after the user signs out and back in.' -f $letter, $path, $u.Name) -ForegroundColor Green
+                Write-Log "Mapped ${letter}: to $path for $($u.Name)"
+            } elseif ($c -eq '2') {
+                $q = ([string](Read-Host '  Printer path, e.g. \\printserver\HP-Floor2')).Trim()
+                if ($q -notmatch '^\\\\[^\\]+\\.+') { Write-Host '  That is not a \\server\printer path.' -ForegroundColor Yellow; return }
+                cmd /c "rundll32 printui.dll,PrintUIEntry /ga /n`"$q`""
+                Start-Sleep -Seconds 3
+                Restart-Service Spooler -Force -ErrorAction SilentlyContinue
+                Write-Host ('  {0} added for all users (shows at their next sign-in).' -f $q) -ForegroundColor Green
+                Write-Log "Added shared printer $q"
+            } elseif ($c -eq '3') {
+                $ip = ([string](Read-Host '  Printer IP address')).Trim()
+                if ($ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { Write-Host '  That is not an IP address.' -ForegroundColor Yellow; return }
+                if (-not (Test-Connection $ip -Count 1 -Quiet -ErrorAction SilentlyContinue)) { Write-Host '  Warning: the printer does not answer ping.' -ForegroundColor Yellow }
+                $drivers = @(Get-PrinterDriver -ErrorAction SilentlyContinue | Sort-Object Name)
+                for ($i = 0; $i -lt $drivers.Count; $i++) { Write-Host ('   {0,2}. {1}' -f ($i + 1), $drivers[$i].Name) }
+                Write-Host '  (Install the printer maker''s driver first if it is not listed.)' -ForegroundColor DarkGray
+                $n = 0; $a = Read-Host '  Driver number'
+                if (-not ([int]::TryParse($a, [ref]$n) -and $n -ge 1 -and $n -le $drivers.Count)) { Write-Host '  Cancelled.' -ForegroundColor Yellow; return }
+                $name = ([string](Read-Host '  Name to show for this printer')).Trim()
+                if (-not $name) { $name = "Printer $ip" }
+                $port = "IP_$ip"
+                if (-not (Get-PrinterPort -Name $port -ErrorAction SilentlyContinue)) { Add-PrinterPort -Name $port -PrinterHostAddress $ip }
+                try { Add-Printer -Name $name -DriverName $drivers[$n - 1].Name -PortName $port -ErrorAction Stop; Write-Host "  Printer '$name' added." -ForegroundColor Green; Write-Log "Added IP printer $name ($ip)" }
+                catch { Write-Host ('  Failed: ' + $_.Exception.Message) -ForegroundColor Red }
+            }
+        }
+    }
+
+    '26' = @{
+        Name = 'New PC setup (guided: name/domain, apps, policy, report)'
+        Run  = {
+            $steps = @(
+                @('5',  'Rename user, computer name and join domain'),
+                @('21', 'Install common apps'),
+                @('15', 'Group Policy update'),
+                @('16', 'Remote Desktop on/off'),
+                @('20', 'Save PC report for the records')
+            )
+            foreach ($s in $steps) {
+                Write-Host ''
+                if (Confirm-Action ("  Next: {0}. Run it?" -f $s[1])) {
+                    Write-Log ('New PC setup: ' + $Tools[$s[0]].Name)
+                    try { & $Tools[$s[0]].Run } catch { Write-Host ('  Error: ' + $_.Exception.Message) -ForegroundColor Red }
+                }
+            }
+            Write-Host "`n  New PC setup finished. Restart the PC if any step asked for it." -ForegroundColor Green
+        }
+    }
 }
 
 do {
@@ -1770,6 +2094,7 @@ do {
     Write-Host '==============================' -ForegroundColor Cyan
     Write-Host '           MAIN MENU          ' -ForegroundColor Cyan
     Write-Host '==============================' -ForegroundColor Cyan
+    Write-Host ('  Menu version {0}' -f $MenuVersion) -ForegroundColor DarkGray
     foreach ($k in $Tools.Keys) {
         if ($k -eq '7') { Write-Host ' ---------- Everyday IT support ----------' -ForegroundColor DarkGray }
         Write-Host (" [{0,2}] {1}" -f $k, $Tools[$k].Name)
@@ -1780,6 +2105,7 @@ do {
 
     if ($choice -eq 'Q') { break }
     if ($Tools.Contains($choice)) {
+        Write-Log ('Ran: ' + $Tools[$choice].Name)
         try { & $Tools[$choice].Run }
         catch { Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red }
         Wait-Menu
